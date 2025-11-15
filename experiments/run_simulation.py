@@ -52,6 +52,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 
 import pandas as pd
+from tqdm import tqdm
 
 from experiments.dgrover import GroverControl, GroverTarget
 from experiments.dgrover_2 import AliceDGrover2, BobDGrover2
@@ -132,16 +133,18 @@ def sweep_parameters(
     names = ["Alice", "Bob"] + (["Charlie"] if len(classes) > 2 else [])
 
     if experiment == "dgrover":
-        peers = names[:-1]
-        trgt_peer = names[-1]
-        programs = {peer: GroverControl(trgt_peer, rounds) for peer in peers}
-        programs[trgt_peer] = GroverTarget(peers, rounds)
-        # TODO: Generalize to n qubits
+        node_names = [stack.name for stack in cfg.stacks]
+        control_peers = node_names[:-1]
+        target_peer = node_names[-1]
+        num_qubits = len(node_names)
+
         programs = {
-            "Alice": GroverControl("Charlie", rounds),
-            "Bob": GroverControl("Charlie", rounds),
-            "Charlie": GroverTarget(["Alice", "Bob"], rounds),
+            peer: GroverControl(target_peer, rounds, num_qubits)
+            for peer in control_peers
         }
+        programs[target_peer] = GroverTarget(
+            control_peers, rounds, num_qubits
+        )
     else:
         programs = {
             name: cls(num_epr_rounds=rounds)
@@ -158,7 +161,14 @@ def sweep_parameters(
 
     # Use ProcessPoolExecutor to parallelize the combinations.
     with ProcessPoolExecutor() as executor:
-        results = list(executor.map(func, comb_list))
+        iterator = executor.map(func, comb_list)
+        results = list(
+            tqdm(
+                iterator,
+                total=len(comb_list),
+                desc="Parameter combinations",
+            )
+        )
 
     df = pd.DataFrame(results)
     csv_path = os.path.join(output_dir, f"{experiment}_results.csv")

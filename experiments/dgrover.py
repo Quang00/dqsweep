@@ -7,7 +7,6 @@ between n parties.
 """
 
 import numpy as np
-
 from netqasm.sdk.qubit import Qubit
 from netsquid.util.simtools import MILLISECOND, sim_time
 
@@ -19,19 +18,25 @@ from utils.routines import (
 )
 
 
-# TODO: Generalize to n qubits
-n = 3  # Number of qubits
-N = 2**n  # Number of elements
-iteration = int(np.round(np.pi / 4 * np.sqrt(N)))  # Number of iterations
+def grover_iterations(num_qubits: int) -> int:
+    size = 2 ** num_qubits
+    iterations = int(np.round(np.pi / 4 * np.sqrt(size)))
+    return max(1, iterations)
+
+
 # =============================================================================
 # Grover's Control for distributed Grover on n qubits
 # =============================================================================
 class GroverControl(Program):
-    """Implements Control's side of distributed Grover on n qubits."""
+    """Implements the control side of distributed Grover on n qubits."""
 
-    def __init__(self, target_peer: str, num_epr_rounds: int):
+    def __init__(
+        self, target_peer: str, num_epr_rounds: int, num_qubits: int
+    ) -> None:
         self.target_peer = target_peer
         self._num_epr_rounds = num_epr_rounds
+        self._num_qubits = num_qubits
+        self._num_iterations = grover_iterations(self._num_qubits)
 
     @property
     def meta(self) -> ProgramMeta:
@@ -49,7 +54,7 @@ class GroverControl(Program):
             ctrl_qubit.H()
 
             # --- Oracle ---
-            for _ in range(iteration):
+            for _ in range(self._num_iterations):
                 yield from distributed_n_qubit_controlled_u_control(
                     context, self.target_peer, ctrl_qubit
                 )
@@ -75,21 +80,27 @@ class GroverControl(Program):
 # Grover's Target for distributed Grover on n qubits
 # =============================================================================
 class GroverTarget(Program):
-    """Implements Target's side of distributed Grover on n qubits."""
+    """Implements the target side of distributed Grover on n qubits."""
 
-    def __init__(self, control_peers: list, num_epr_rounds: int):
-        self.control_peers = control_peers
+    def __init__(
+        self, control_peers: list[str], num_epr_rounds: int, num_qubits: int
+    ) -> None:
+        self.control_peers = list(control_peers)
         self._num_epr_rounds = num_epr_rounds
+        self._num_qubits = num_qubits
+        self._num_iterations = grover_iterations(self._num_qubits)
         self.fidelities = []
         self.simulation_times = []
 
     @property
     def meta(self) -> ProgramMeta:
+        ancillary_qubits = max(len(self.control_peers) - 1, 0)
+        max_qubits = 1 + len(self.control_peers) + ancillary_qubits
         return ProgramMeta(
             name="dgrover",
             csockets=self.control_peers,
             epr_sockets=self.control_peers,
-            max_qubits=2,
+            max_qubits=max_qubits,
         )
 
     def run(self, context: ProgramContext):
@@ -98,15 +109,17 @@ class GroverTarget(Program):
             target_qubit = Qubit(context.connection)
             target_qubit.H()
 
+            phase_oracle = multi_controlled_u_gate(
+                context, lambda control, target: control.cphase(target)
+            )
+
             # --- Oracle ---
-            for _ in range(iteration):
+            for _ in range(self._num_iterations):
                 yield from distributed_n_qubit_controlled_u_target(
                     context,
                     self.control_peers,
                     target_qubit,
-                    multi_controlled_u_gate(
-                        context, lambda control, target: control.cphase(target)
-                    ),
+                    phase_oracle,
                 )
 
                 # --- Diffusion ---
@@ -116,9 +129,7 @@ class GroverTarget(Program):
                     context,
                     self.control_peers,
                     target_qubit,
-                    multi_controlled_u_gate(
-                        context, lambda control, target: control.cphase(target)
-                    ),
+                    phase_oracle,
                 )
                 target_qubit.X()
                 target_qubit.H()
@@ -128,7 +139,7 @@ class GroverTarget(Program):
             all_msg = []
             for control_peer in self.control_peers:
                 msg = yield from context.csockets[control_peer].recv()
-                all_msg.append(msg)
+                all_msg.append(int(msg))
 
             if len(all_msg) == len(self.control_peers):
                 target_meas = target_qubit.measure()
